@@ -16,16 +16,19 @@
 #include <QPushButton>
 #include <QLineEdit>
 #include <QTimer>
-#include <QNetworkAccessManager>
-#include <QNetworkRequest>
-#include <QNetworkReply>
-#include <QUrl>
-#include <QUrlQuery>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QRegularExpression>
 #include <QList>
+#include <QHash>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <winhttp.h>
+#endif
+#include <thread>
+#include <string>
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
@@ -40,7 +43,6 @@ static QLineEdit *g_apiKeyInput = nullptr;
 static QLabel *g_pollStatusLabel = nullptr;
 
 // Monitoring state
-static QNetworkAccessManager *g_netManager = nullptr;
 static QTimer *g_pollTimer = nullptr;
 static QString g_obsMainStatus = "OFFLINE";
 static QString g_obsMainColor = "#aaaaaa";
@@ -57,19 +59,83 @@ static QString extract_youtube_video_id(const QString &url)
 	if (trimmed.isEmpty())
 		return {};
 
-	// Matches watch?v=ID, live/ID, youtu.be/ID, embed/ID
 	static const QRegularExpression re(
 		R"((?:youtube\.com/(?:watch\?.*v=|live/|embed/)|youtu\.be/)([A-Za-z0-9_-]{11}))");
 	QRegularExpressionMatch match = re.match(trimmed);
 	if (match.hasMatch())
 		return match.captured(1);
 
-	// Also allow pasting a raw 11-character video ID
 	static const QRegularExpression rawIdRe(R"(^[A-Za-z0-9_-]{11}$)");
 	if (rawIdRe.match(trimmed).hasMatch())
 		return trimmed;
 
 	return {};
+}
+
+static bool winhttp_get(const QString &host, const QString &path, QByteArray &outBody, QString &outError)
+{
+#ifdef _WIN32
+	std::wstring wHost = host.toStdWString();
+	std::wstring wPath = path.toStdWString();
+
+	HINTERNET hSession = WinHttpOpen(L"OBSLiveControlMonitor/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+	                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+	if (!hSession) {
+		outError = "WinHttpOpen failed";
+		return false;
+	}
+
+	HINTERNET hConnect = WinHttpConnect(hSession, wHost.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+	if (!hConnect) {
+		WinHttpCloseHandle(hSession);
+		outError = "WinHttpConnect failed";
+		return false;
+	}
+
+	HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", wPath.c_str(), nullptr, WINHTTP_NO_REFERER,
+	                                        WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+	if (!hRequest) {
+		WinHttpCloseHandle(hConnect);
+		WinHttpCloseHandle(hSession);
+		outError = "WinHttpOpenRequest failed";
+		return false;
+	}
+
+	BOOL ok = WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+	if (ok)
+		ok = WinHttpReceiveResponse(hRequest, nullptr);
+
+	if (!ok) {
+		outError = QString("HTTPS request failed (error %1)").arg(GetLastError());
+		WinHttpCloseHandle(hRequest);
+		WinHttpCloseHandle(hConnect);
+		WinHttpCloseHandle(hSession);
+		return false;
+	}
+
+	outBody.clear();
+	DWORD bytesAvailable = 0;
+	do {
+		if (!WinHttpQueryDataAvailable(hRequest, &bytesAvailable) || bytesAvailable == 0)
+			break;
+		QByteArray chunk(bytesAvailable, '\0');
+		DWORD bytesRead = 0;
+		if (WinHttpReadData(hRequest, chunk.data(), bytesAvailable, &bytesRead) && bytesRead > 0) {
+			outBody.append(chunk.constData(), bytesRead);
+		}
+	} while (bytesAvailable > 0);
+
+	WinHttpCloseHandle(hRequest);
+	WinHttpCloseHandle(hConnect);
+	WinHttpCloseHandle(hSession);
+	return true;
+#else
+	Q_UNUSED(host);
+	Q_UNUSED(path);
+	Q_UNUSED(outBody);
+	outError = "WinHTTP is only available on Windows";
+	return false;
+#endif
 }
 
 static void update_overview_ui(const QString &obsStatus, const QString &obsColor,
@@ -114,7 +180,7 @@ static void set_row_status(int row, const QString &title, const QString &obsStat
 
 static void poll_youtube_destinations()
 {
-	if (!g_netManager || g_ytDestinations.isEmpty())
+	if (g_ytDestinations.isEmpty())
 		return;
 
 	const QString apiKey = g_apiKeyInput ? g_apiKeyInput->text().trimmed() : "";
@@ -133,81 +199,104 @@ static void poll_youtube_destinations()
 	for (const auto &dest : g_ytDestinations) {
 		ids << dest.videoId;
 	}
+	const QList<YouTubeDestination> destCopy = g_ytDestinations;
+	const QString path = QString("/youtube/v3/videos?part=snippet,liveStreamingDetails&id=%1&key=%2")
+	                             .arg(ids.join(','), apiKey);
 
-	QUrl url("https://www.googleapis.com/youtube/v3/videos");
-	QUrlQuery query;
-	query.addQueryItem("part", "snippet,liveStreamingDetails");
-	query.addQueryItem("id", ids.join(','));
-	query.addQueryItem("key", apiKey);
-	url.setQuery(query);
+	std::thread([path, destCopy]() {
+		QByteArray body;
+		QString err;
+		const bool ok = winhttp_get("www.googleapis.com", path, body, err);
 
-	QNetworkRequest request(url);
-	QNetworkReply *reply = g_netManager->get(request);
-
-	QObject::connect(reply, &QNetworkReply::finished, [reply]() {
-		reply->deleteLater();
-		if (reply->error() != QNetworkReply::NoError) {
-			if (g_pollStatusLabel) {
-				g_pollStatusLabel->setText("API Error: " + reply->errorString());
-				g_pollStatusLabel->setStyleSheet("color: #e74c3c;");
-			}
-			for (int i = 0; i < g_ytDestinations.size(); ++i) {
-				set_row_status(i + 1, QString(), g_obsMainStatus, g_obsMainColor, "API UNAVAILABLE", "#e74c3c");
-			}
+		if (!g_destinationsTable)
 			return;
-		}
 
-		const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
-		const QJsonArray items = doc.object().value("items").toArray();
+		QMetaObject::invokeMethod(
+			g_destinationsTable,
+			[ok, body, err, destCopy]() {
+				if (!ok) {
+					if (g_pollStatusLabel) {
+						g_pollStatusLabel->setText("API Error: " + err);
+						g_pollStatusLabel->setStyleSheet("color: #e74c3c;");
+					}
+					for (int i = 0; i < destCopy.size(); ++i) {
+						set_row_status(i + 1, QString(), g_obsMainStatus, g_obsMainColor,
+						               "API UNAVAILABLE", "#e74c3c");
+					}
+					return;
+				}
 
-		QHash<QString, QJsonObject> byId;
-		for (const auto &val : items) {
-			const QJsonObject obj = val.toObject();
-			byId.insert(obj.value("id").toString(), obj);
-		}
+				const QJsonDocument doc = QJsonDocument::fromJson(body);
+				const QJsonArray items = doc.object().value("items").toArray();
 
-		int liveCount = 0;
-		for (int i = 0; i < g_ytDestinations.size(); ++i) {
-			const auto &dest = g_ytDestinations[i];
-			if (!byId.contains(dest.videoId)) {
-				set_row_status(i + 1, "ID: " + dest.videoId, g_obsMainStatus, g_obsMainColor, "NOT FOUND / PRIVATE", "#e74c3c");
-				continue;
-			}
+				if (doc.object().contains("error")) {
+					const QString apiMsg = doc.object().value("error").toObject().value("message").toString("API error");
+					if (g_pollStatusLabel) {
+						g_pollStatusLabel->setText("YouTube API: " + apiMsg);
+						g_pollStatusLabel->setStyleSheet("color: #e74c3c;");
+					}
+					for (int i = 0; i < destCopy.size(); ++i) {
+						set_row_status(i + 1, QString(), g_obsMainStatus, g_obsMainColor,
+						               "API ERROR", "#e74c3c");
+					}
+					return;
+				}
 
-			const QJsonObject obj = byId.value(dest.videoId);
-			const QJsonObject snippet = obj.value("snippet").toObject();
-			const QJsonObject liveDetails = obj.value("liveStreamingDetails").toObject();
+				QHash<QString, QJsonObject> byId;
+				for (const auto &val : items) {
+					const QJsonObject obj = val.toObject();
+					byId.insert(obj.value("id").toString(), obj);
+				}
 
-			const QString title = snippet.value("title").toString("YouTube Stream");
-			const QString liveContent = snippet.value("liveBroadcastContent").toString();
-			const bool hasEnded = liveDetails.contains("actualEndTime");
+				int liveCount = 0;
+				for (int i = 0; i < destCopy.size(); ++i) {
+					const auto &dest = destCopy[i];
+					if (!byId.contains(dest.videoId)) {
+						set_row_status(i + 1, "ID: " + dest.videoId, g_obsMainStatus, g_obsMainColor,
+						               "NOT FOUND / PRIVATE", "#e74c3c");
+						continue;
+					}
 
-			if (liveContent == "live") {
-				liveCount++;
-				set_row_status(i + 1, title, g_obsMainStatus, g_obsMainColor, "LIVE CONFIRMED", "#2ecc71");
-			} else if (liveContent == "upcoming") {
-				set_row_status(i + 1, title, g_obsMainStatus, g_obsMainColor, "UPCOMING / STARTING", "#f39c12");
-			} else if (hasEnded || liveContent == "none") {
-				set_row_status(i + 1, title, g_obsMainStatus, g_obsMainColor, "BROADCAST ENDED", "#e74c3c");
-			} else {
-				set_row_status(i + 1, title, g_obsMainStatus, g_obsMainColor, "UNKNOWN", "#f39c12");
-			}
-		}
+					const QJsonObject obj = byId.value(dest.videoId);
+					const QJsonObject snippet = obj.value("snippet").toObject();
+					const QJsonObject liveDetails = obj.value("liveStreamingDetails").toObject();
 
-		if (g_pollStatusLabel) {
-			g_pollStatusLabel->setText(
-				QString("Last checked %1 — %2/%3 live confirmed")
-					.arg(QDateTime::currentDateTime().toString("hh:mm:ss"))
-					.arg(liveCount)
-					.arg(g_ytDestinations.size()));
-			g_pollStatusLabel->setStyleSheet(liveCount > 0 ? "color: #2ecc71;" : "color: #f39c12;");
-		}
+					const QString title = snippet.value("title").toString("YouTube Stream");
+					const QString liveContent = snippet.value("liveBroadcastContent").toString();
+					const bool hasEnded = liveDetails.contains("actualEndTime");
 
-		update_overview_ui(
-			g_obsMainStatus, g_obsMainColor,
-			QString("%1 / %2 YouTube live confirmed").arg(liveCount).arg(g_ytDestinations.size()),
-			liveCount > 0 ? "#2ecc71" : "#f39c12");
-	});
+					if (liveContent == "live") {
+						liveCount++;
+						set_row_status(i + 1, title, g_obsMainStatus, g_obsMainColor,
+						               "LIVE CONFIRMED", "#2ecc71");
+					} else if (liveContent == "upcoming") {
+						set_row_status(i + 1, title, g_obsMainStatus, g_obsMainColor,
+						               "UPCOMING / STARTING", "#f39c12");
+					} else if (hasEnded || liveContent == "none") {
+						set_row_status(i + 1, title, g_obsMainStatus, g_obsMainColor,
+						               "BROADCAST ENDED", "#e74c3c");
+					} else {
+						set_row_status(i + 1, title, g_obsMainStatus, g_obsMainColor,
+						               "UNKNOWN", "#f39c12");
+					}
+				}
+
+				if (g_pollStatusLabel) {
+					g_pollStatusLabel->setText(
+						QString("Last checked %1 — %2/%3 live confirmed")
+							.arg(QDateTime::currentDateTime().toString("hh:mm:ss"))
+							.arg(liveCount)
+							.arg(destCopy.size()));
+					g_pollStatusLabel->setStyleSheet(liveCount > 0 ? "color: #2ecc71;" : "color: #f39c12;");
+				}
+
+				update_overview_ui(
+					g_obsMainStatus, g_obsMainColor,
+					QString("%1 / %2 YouTube live confirmed").arg(liveCount).arg(destCopy.size()),
+					liveCount > 0 ? "#2ecc71" : "#f39c12");
+			},
+			Qt::QueuedConnection);
+	}).detach();
 }
 
 static void rebuild_destinations_from_input()
@@ -226,14 +315,12 @@ static void rebuild_destinations_from_input()
 
 	g_destinationsTable->setRowCount(1 + g_ytDestinations.size());
 
-	// Row 0: Main OBS output
 	g_destinationsTable->setItem(0, 0, new QTableWidgetItem("OBS Main"));
 	g_destinationsTable->setItem(0, 1, new QTableWidgetItem("Primary Output"));
 	g_destinationsTable->setItem(0, 2, new QTableWidgetItem(g_obsMainStatus));
 	g_destinationsTable->setItem(0, 3, new QTableWidgetItem("N/A"));
 	g_destinationsTable->setItem(0, 4, new QTableWidgetItem("--:--:--"));
 
-	// Rows 1..N: YouTube links
 	for (int i = 0; i < g_ytDestinations.size(); ++i) {
 		const int row = i + 1;
 		g_destinationsTable->setItem(row, 0, new QTableWidgetItem("YouTube"));
@@ -286,9 +373,8 @@ static QWidget *create_monitor_dock(QWidget *parent)
 	auto *rootLayout = new QVBoxLayout(root);
 	rootLayout->setContentsMargins(6, 6, 6, 6);
 
-	g_netManager = new QNetworkAccessManager(root);
 	g_pollTimer = new QTimer(root);
-	g_pollTimer->setInterval(15000); // Check every 15 seconds
+	g_pollTimer->setInterval(15000);
 	QObject::connect(g_pollTimer, &QTimer::timeout, []() { poll_youtube_destinations(); });
 	g_pollTimer->start();
 
@@ -428,7 +514,6 @@ void obs_module_unload(void)
 		g_pollTimer->stop();
 		g_pollTimer = nullptr;
 	}
-	g_netManager = nullptr;
 	g_obsStatusLabel = nullptr;
 	g_platformStatusLabel = nullptr;
 	g_lastUpdatedLabel = nullptr;
