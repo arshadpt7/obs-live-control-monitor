@@ -58,6 +58,7 @@ static QLabel *g_bitrateLabel = nullptr;
 static QTableWidget *g_destinationsTable = nullptr;
 static QPlainTextEdit *g_linksInput = nullptr;
 static QLineEdit *g_apiKeyInput = nullptr;
+static QLabel *g_keyStatusLabel = nullptr;
 static QLabel *g_pollStatusLabel = nullptr;
 
 // Timers & state
@@ -711,13 +712,41 @@ static QWidget *create_monitor_dock(QWidget *parent)
 	g_apiKeyInput->setPlaceholderText("Paste your AIza... API key here");
 	settingsLayout->addWidget(g_apiKeyInput);
 
+	auto *keyBtnRow = new QHBoxLayout();
+	auto *saveKeyBtn = new QPushButton("Save Key", settingsTab);
+	g_keyStatusLabel = new QLabel("", settingsTab);
+	g_keyStatusLabel->setStyleSheet("color: #2ecc71; font-size: 11px;");
+	keyBtnRow->addWidget(saveKeyBtn);
+	keyBtnRow->addWidget(g_keyStatusLabel);
+	keyBtnRow->addStretch();
+	settingsLayout->addLayout(keyBtnRow);
+
 	settingsLayout->addWidget(
 		new QLabel("Note: Your key is kept hidden on screen. Do not share or commit it to GitHub.", settingsTab));
 	settingsLayout->addStretch();
 	tabs->addTab(settingsTab, "Settings");
 
+	// Load saved settings BEFORE connecting auto-save
 	load_plugin_settings();
-	QObject::connect(g_apiKeyInput, &QLineEdit::editingFinished, []() { save_plugin_settings(); });
+	if (g_apiKeyInput && !g_apiKeyInput->text().trimmed().isEmpty() && g_keyStatusLabel) {
+		g_keyStatusLabel->setText("Key loaded from disk.");
+	}
+
+	QObject::connect(g_apiKeyInput, &QLineEdit::textChanged, []() {
+		save_plugin_settings();
+		if (g_keyStatusLabel) {
+			g_keyStatusLabel->setText("Auto-saved!");
+			g_keyStatusLabel->setStyleSheet("color: #2ecc71; font-size: 11px;");
+		}
+	});
+	QObject::connect(saveKeyBtn, &QPushButton::clicked, []() {
+		save_plugin_settings();
+		if (g_keyStatusLabel) {
+			g_keyStatusLabel->setText("Saved to disk!");
+			g_keyStatusLabel->setStyleSheet("color: #2ecc71; font-size: 11px;");
+		}
+	});
+
 	if (!g_linksInput->toPlainText().trimmed().isEmpty()) {
 		rebuild_destinations_from_input();
 	}
@@ -770,6 +799,7 @@ void obs_module_unload(void)
 	g_destinationsTable = nullptr;
 	g_linksInput = nullptr;
 	g_apiKeyInput = nullptr;
+	g_keyStatusLabel = nullptr;
 	g_pollStatusLabel = nullptr;
 	obs_log(LOG_INFO, "plugin unloaded");
 }
