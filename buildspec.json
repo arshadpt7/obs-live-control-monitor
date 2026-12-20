@@ -36,10 +36,10 @@
             "bundleId": "com.example.plugintemplate-for-obs"
         }
     },
-    "name": "plugintemplate-for-obs",
+    "name": "obs-live-control-monitor",
     "displayName": "OBS Live Control Monitor",
     "version": "1.0.0",
-    "author": "Your Name Here",
-    "website": "https://example.com",
+    "author": "arshadpt7",
+    "website": "https://github.com/arshadpt7/obs-live-control-monitor",
     "email": "me@example.com"
 }
