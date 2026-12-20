@@ -24,6 +24,7 @@
 #include <QRegularExpression>
 #include <QList>
 #include <QHash>
+#include <QSettings>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -519,6 +520,29 @@ static void on_frontend_event(enum obs_frontend_event event, void *)
 	}
 }
 
+static void save_plugin_settings()
+{
+	QSettings settings(QSettings::IniFormat, QSettings::UserScope, "OBSLiveControlMonitor", "plugin");
+	if (g_apiKeyInput) {
+		settings.setValue("youtube_api_key", g_apiKeyInput->text().trimmed());
+	}
+	if (g_linksInput) {
+		settings.setValue("youtube_links", g_linksInput->toPlainText());
+	}
+	settings.sync();
+}
+
+static void load_plugin_settings()
+{
+	QSettings settings(QSettings::IniFormat, QSettings::UserScope, "OBSLiveControlMonitor", "plugin");
+	if (g_apiKeyInput) {
+		g_apiKeyInput->setText(settings.value("youtube_api_key", "").toString());
+	}
+	if (g_linksInput) {
+		g_linksInput->setPlainText(settings.value("youtube_links", "").toString());
+	}
+}
+
 static QWidget *create_monitor_dock(QWidget *parent)
 {
 	auto *root = new QWidget(parent);
@@ -646,7 +670,10 @@ static QWidget *create_monitor_dock(QWidget *parent)
 
 	destLayout->addWidget(g_destinationsTable);
 
-	QObject::connect(monitorBtn, &QPushButton::clicked, []() { rebuild_destinations_from_input(); });
+	QObject::connect(monitorBtn, &QPushButton::clicked, []() {
+		save_plugin_settings();
+		rebuild_destinations_from_input();
+	});
 	QObject::connect(checkNowBtn, &QPushButton::clicked, []() { poll_youtube_destinations(); });
 
 	tabs->addTab(destTab, "Destinations");
@@ -689,6 +716,12 @@ static QWidget *create_monitor_dock(QWidget *parent)
 	settingsLayout->addStretch();
 	tabs->addTab(settingsTab, "Settings");
 
+	load_plugin_settings();
+	QObject::connect(g_apiKeyInput, &QLineEdit::editingFinished, []() { save_plugin_settings(); });
+	if (!g_linksInput->toPlainText().trimmed().isEmpty()) {
+		rebuild_destinations_from_input();
+	}
+
 	rootLayout->addWidget(tabs);
 	return root;
 }
@@ -706,6 +739,7 @@ bool obs_module_load(void)
 
 void obs_module_unload(void)
 {
+	save_plugin_settings();
 	obs_frontend_remove_event_callback(on_frontend_event, nullptr);
 	if (g_pollTimer) {
 		g_pollTimer->stop();
