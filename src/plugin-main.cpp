@@ -1,10 +1,12 @@
 #include <obs-module.h>
 #include <obs-frontend-api.h>
 #include <plugin-support.h>
+#include <util/platform.h>
 
 #include <QWidget>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
+#include <QGridLayout>
 #include <QLabel>
 #include <QFrame>
 #include <QTabWidget>
@@ -33,17 +35,38 @@
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
-// UI pointers
+// UI pointers - Status
 static QLabel *g_obsStatusLabel = nullptr;
 static QLabel *g_platformStatusLabel = nullptr;
 static QLabel *g_lastUpdatedLabel = nullptr;
+
+// UI pointers - OBS Stats (Overview Tab)
+static QLabel *g_cpuLabel = nullptr;
+static QLabel *g_memLabel = nullptr;
+static QLabel *g_diskFreeLabel = nullptr;
+static QLabel *g_diskFullInLabel = nullptr;
+static QLabel *g_fpsLabel = nullptr;
+static QLabel *g_renderTimeLabel = nullptr;
+static QLabel *g_renderLagLabel = nullptr;
+static QLabel *g_encodeLagLabel = nullptr;
+static QLabel *g_droppedFramesLabel = nullptr;
+static QLabel *g_totalDataLabel = nullptr;
+static QLabel *g_bitrateLabel = nullptr;
+
+// UI pointers - Destinations & Settings
 static QTableWidget *g_destinationsTable = nullptr;
 static QPlainTextEdit *g_linksInput = nullptr;
 static QLineEdit *g_apiKeyInput = nullptr;
 static QLabel *g_pollStatusLabel = nullptr;
 
-// Monitoring state
+// Timers & state
 static QTimer *g_pollTimer = nullptr;
+static QTimer *g_statsTimer = nullptr;
+static os_cpu_usage_info_t *g_cpuUsageInfo = nullptr;
+static uint64_t g_lastStreamBytes = 0;
+static uint64_t g_lastRecordBytes = 0;
+static qint64 g_lastStatsTimeMs = 0;
+
 static QString g_obsMainStatus = "OFFLINE";
 static QString g_obsMainColor = "#aaaaaa";
 
@@ -138,6 +161,134 @@ static bool winhttp_get(const QString &host, const QString &path, QByteArray &ou
 #endif
 }
 
+static QString format_bytes(uint64_t bytes)
+{
+	const double kb = 1024.0;
+	const double mb = kb * 1024.0;
+	const double gb = mb * 1024.0;
+	if (bytes >= gb)
+		return QString::number(bytes / gb, 'f', 2) + " GB";
+	if (bytes >= mb)
+		return QString::number(bytes / mb, 'f', 1) + " MB";
+	return QString::number(bytes / kb, 'f', 0) + " KB";
+}
+
+static QString format_duration_minutes(double seconds)
+{
+	if (seconds <= 0.0)
+		return "N/A";
+	const qint64 totalSec = static_cast<qint64>(seconds);
+	const qint64 hours = totalSec / 3600;
+	const qint64 mins = (totalSec % 3600) / 60;
+	if (hours > 99)
+		return ">99 hrs";
+	return QString("%1h %2m").arg(hours).arg(mins, 2, 10, QChar('0'));
+}
+
+static void update_obs_stats()
+{
+	const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+	const double elapsedSec = (g_lastStatsTimeMs > 0) ? (nowMs - g_lastStatsTimeMs) / 1000.0 : 1.0;
+	g_lastStatsTimeMs = nowMs;
+
+	// 1. CPU & Memory
+	if (g_cpuUsageInfo && g_cpuLabel) {
+		const double cpu = os_cpu_usage_info_query(g_cpuUsageInfo);
+		g_cpuLabel->setText(QString("%1%").arg(cpu, 0, 'f', 1));
+	}
+	if (g_memLabel) {
+		const double memMb = os_get_proc_resident_size() / (1024.0 * 1024.0);
+		g_memLabel->setText(QString("%1 MB").arg(memMb, 0, 'f', 1));
+	}
+
+	// 2. FPS & Render time
+	if (g_fpsLabel) {
+		const double fps = obs_get_active_fps();
+		g_fpsLabel->setText(QString("%1").arg(fps, 0, 'f', 2));
+	}
+	if (g_renderTimeLabel) {
+		const double avgMs = static_cast<double>(obs_get_average_frame_time_ns()) / 1000000.0;
+		g_renderTimeLabel->setText(QString("%1 ms").arg(avgMs, 0, 'f', 1));
+	}
+
+	// 3. Rendering lag & Encoding lag
+	if (g_renderLagLabel) {
+		const uint32_t lagged = obs_get_lagged_frames();
+		const uint32_t total = obs_get_total_frames();
+		const double pct = (total > 0) ? (static_cast<double>(lagged) * 100.0 / total) : 0.0;
+		g_renderLagLabel->setText(QString("%1 / %2 (%3%)").arg(lagged).arg(total).arg(pct, 0, 'f', 1));
+		g_renderLagLabel->setStyleSheet(pct > 1.0 ? "color: #e74c3c; font-weight: bold;" : "");
+	}
+	if (g_encodeLagLabel) {
+		video_t *video = obs_get_video();
+		const uint32_t skipped = video ? video_output_get_skipped_frames(video) : 0;
+		const uint32_t totalEnc = video ? video_output_get_total_frames(video) : 0;
+		const double pct = (totalEnc > 0) ? (static_cast<double>(skipped) * 100.0 / totalEnc) : 0.0;
+		g_encodeLagLabel->setText(QString("%1 / %2 (%3%)").arg(skipped).arg(totalEnc).arg(pct, 0, 'f', 1));
+		g_encodeLagLabel->setStyleSheet(pct > 1.0 ? "color: #e74c3c; font-weight: bold;" : "");
+	}
+
+	// 4. Disk Space & Disk full in (approx.)
+	const uint64_t freeBytes = os_get_free_disk_space("C:\\");
+	if (g_diskFreeLabel) {
+		g_diskFreeLabel->setText(format_bytes(freeBytes));
+	}
+	if (g_diskFullInLabel) {
+		obs_output_t *recOut = obs_frontend_get_recording_output();
+		if (recOut && obs_output_active(recOut)) {
+			const uint64_t recBytes = obs_output_get_total_bytes(recOut);
+			const double bytesPerSec = (recBytes >= g_lastRecordBytes && elapsedSec > 0.0)
+			                                   ? (recBytes - g_lastRecordBytes) / elapsedSec
+			                                   : 0.0;
+			g_lastRecordBytes = recBytes;
+			if (bytesPerSec > 1024.0) {
+				g_diskFullInLabel->setText(format_duration_minutes(freeBytes / bytesPerSec));
+			} else {
+				g_diskFullInLabel->setText("Calculating...");
+			}
+		} else {
+			g_lastRecordBytes = 0;
+			g_diskFullInLabel->setText("Not recording");
+		}
+		if (recOut)
+			obs_output_release(recOut);
+	}
+
+	// 5. Main Stream Output Stats
+	obs_output_t *streamOut = obs_frontend_get_streaming_output();
+	if (streamOut && obs_output_active(streamOut)) {
+		const int dropped = obs_output_get_frames_dropped(streamOut);
+		const int totalFrames = obs_output_get_total_frames(streamOut);
+		const uint64_t totalBytes = obs_output_get_total_bytes(streamOut);
+		const double kbps = (totalBytes >= g_lastStreamBytes && elapsedSec > 0.0)
+		                            ? ((totalBytes - g_lastStreamBytes) * 8.0 / 1000.0) / elapsedSec
+		                            : 0.0;
+		g_lastStreamBytes = totalBytes;
+
+		if (g_droppedFramesLabel) {
+			const double pct = (totalFrames > 0) ? (static_cast<double>(dropped) * 100.0 / totalFrames) : 0.0;
+			g_droppedFramesLabel->setText(QString("%1 / %2 (%3%)").arg(dropped).arg(totalFrames).arg(pct, 0, 'f', 1));
+			g_droppedFramesLabel->setStyleSheet(pct > 1.0 ? "color: #e74c3c; font-weight: bold;" : "");
+		}
+		if (g_totalDataLabel)
+			g_totalDataLabel->setText(format_bytes(totalBytes));
+		if (g_bitrateLabel)
+			g_bitrateLabel->setText(QString("%1 kb/s").arg(kbps, 0, 'f', 0));
+	} else {
+		g_lastStreamBytes = 0;
+		if (g_droppedFramesLabel) {
+			g_droppedFramesLabel->setText("0 / 0 (0.0%)");
+			g_droppedFramesLabel->setStyleSheet("");
+		}
+		if (g_totalDataLabel)
+			g_totalDataLabel->setText("0.0 MB");
+		if (g_bitrateLabel)
+			g_bitrateLabel->setText("0 kb/s");
+	}
+	if (streamOut)
+		obs_output_release(streamOut);
+}
+
 static void update_overview_ui(const QString &obsStatus, const QString &obsColor,
                                const QString &platformStatus, const QString &platformColor)
 {
@@ -230,7 +381,8 @@ static void poll_youtube_destinations()
 				const QJsonArray items = doc.object().value("items").toArray();
 
 				if (doc.object().contains("error")) {
-					const QString apiMsg = doc.object().value("error").toObject().value("message").toString("API error");
+					const QString apiMsg =
+						doc.object().value("error").toObject().value("message").toString("API error");
 					if (g_pollStatusLabel) {
 						g_pollStatusLabel->setText("YouTube API: " + apiMsg);
 						g_pollStatusLabel->setStyleSheet("color: #e74c3c;");
@@ -373,43 +525,86 @@ static QWidget *create_monitor_dock(QWidget *parent)
 	auto *rootLayout = new QVBoxLayout(root);
 	rootLayout->setContentsMargins(6, 6, 6, 6);
 
+	g_cpuUsageInfo = os_cpu_usage_info_create();
+
 	g_pollTimer = new QTimer(root);
 	g_pollTimer->setInterval(15000);
 	QObject::connect(g_pollTimer, &QTimer::timeout, []() { poll_youtube_destinations(); });
 	g_pollTimer->start();
+
+	g_statsTimer = new QTimer(root);
+	g_statsTimer->setInterval(1000);
+	QObject::connect(g_statsTimer, &QTimer::timeout, []() { update_obs_stats(); });
+	g_statsTimer->start();
 
 	auto *tabs = new QTabWidget(root);
 
 	// 1. Overview Tab
 	auto *overviewTab = new QWidget(tabs);
 	auto *ovLayout = new QVBoxLayout(overviewTab);
-	ovLayout->setContentsMargins(10, 10, 10, 10);
+	ovLayout->setContentsMargins(8, 8, 8, 8);
 	ovLayout->setSpacing(8);
 
-	auto *title = new QLabel("OBS Live Control Monitor", overviewTab);
-	title->setStyleSheet("font-size: 15px; font-weight: bold;");
+	auto *statusCard = new QFrame(overviewTab);
+	statusCard->setFrameShape(QFrame::StyledPanel);
+	auto *statusLayout = new QVBoxLayout(statusCard);
+	statusLayout->setSpacing(4);
 
-	auto *card = new QFrame(overviewTab);
-	card->setFrameShape(QFrame::StyledPanel);
-	auto *cardLayout = new QVBoxLayout(card);
-
-	g_obsStatusLabel = new QLabel("OBS Output Status: OFFLINE", card);
+	g_obsStatusLabel = new QLabel("OBS Output Status: OFFLINE", statusCard);
 	g_obsStatusLabel->setStyleSheet("font-weight: bold; color: #aaaaaa;");
-
-	g_platformStatusLabel = new QLabel("Platform Broadcast Status: OFFLINE", card);
+	g_platformStatusLabel = new QLabel("Platform Broadcast Status: OFFLINE", statusCard);
 	g_platformStatusLabel->setStyleSheet("font-weight: bold; color: #aaaaaa;");
-
-	g_lastUpdatedLabel = new QLabel("Last updated: --:--:--", card);
+	g_lastUpdatedLabel = new QLabel("Last updated: --:--:--", statusCard);
 	g_lastUpdatedLabel->setStyleSheet("color: #888888; font-size: 11px;");
 
-	cardLayout->addWidget(g_obsStatusLabel);
-	cardLayout->addWidget(g_platformStatusLabel);
-	cardLayout->addWidget(g_lastUpdatedLabel);
+	statusLayout->addWidget(g_obsStatusLabel);
+	statusLayout->addWidget(g_platformStatusLabel);
+	statusLayout->addWidget(g_lastUpdatedLabel);
+	ovLayout->addWidget(statusCard);
 
-	ovLayout->addWidget(title);
-	ovLayout->addWidget(card);
-	ovLayout->addWidget(new QLabel("Audio Monitor: Pending Phase 5", overviewTab));
-	ovLayout->addWidget(new QLabel("Video Monitor: Pending Phase 6", overviewTab));
+	// OBS System & Performance Stats card
+	auto *statsCard = new QFrame(overviewTab);
+	statsCard->setFrameShape(QFrame::StyledPanel);
+	auto *grid = new QGridLayout(statsCard);
+	grid->setHorizontalSpacing(14);
+	grid->setVerticalSpacing(4);
+
+	auto addRow = [grid, statsCard](int r, const QString &labelText, QLabel *&valueLabel, const QString &initial) {
+		grid->addWidget(new QLabel(labelText, statsCard), r, 0);
+		valueLabel = new QLabel(initial, statsCard);
+		valueLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+		grid->addWidget(valueLabel, r, 1);
+	};
+
+	addRow(0, "CPU Usage:", g_cpuLabel, "0.0%");
+	addRow(1, "Memory Usage:", g_memLabel, "0.0 MB");
+	addRow(2, "Disk space available (C:):", g_diskFreeLabel, "--");
+	addRow(3, "Disk full in (approx.):", g_diskFullInLabel, "Not recording");
+	addRow(4, "FPS:", g_fpsLabel, "0.00");
+	addRow(5, "Avg time to render frame:", g_renderTimeLabel, "0.0 ms");
+	addRow(6, "Frames missed (rendering lag):", g_renderLagLabel, "0 / 0 (0.0%)");
+	addRow(7, "Skipped frames (encoding lag):", g_encodeLagLabel, "0 / 0 (0.0%)");
+	ovLayout->addWidget(statsCard);
+
+	// Main Stream Output card
+	auto *streamCard = new QFrame(overviewTab);
+	streamCard->setFrameShape(QFrame::StyledPanel);
+	auto *sGrid = new QGridLayout(streamCard);
+	sGrid->setHorizontalSpacing(14);
+	sGrid->setVerticalSpacing(4);
+
+	auto addStreamRow = [sGrid, streamCard](int r, const QString &labelText, QLabel *&valueLabel, const QString &initial) {
+		sGrid->addWidget(new QLabel(labelText, streamCard), r, 0);
+		valueLabel = new QLabel(initial, streamCard);
+		valueLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+		sGrid->addWidget(valueLabel, r, 1);
+	};
+
+	addStreamRow(0, "Dropped Frames (Network):", g_droppedFramesLabel, "0 / 0 (0.0%)");
+	addStreamRow(1, "Total Data:", g_totalDataLabel, "0.0 MB");
+	addStreamRow(2, "Output Bitrate:", g_bitrateLabel, "0 kb/s");
+	ovLayout->addWidget(streamCard);
+
 	ovLayout->addStretch();
 	tabs->addTab(overviewTab, "Overview");
 
@@ -481,14 +676,16 @@ static QWidget *create_monitor_dock(QWidget *parent)
 	auto *settingsTab = new QWidget(tabs);
 	auto *settingsLayout = new QVBoxLayout(settingsTab);
 	settingsLayout->setContentsMargins(10, 10, 10, 10);
-	settingsLayout->addWidget(new QLabel("YouTube Data API v3 Key (single key for all public/unlisted links):", settingsTab));
+	settingsLayout->addWidget(
+		new QLabel("YouTube Data API v3 Key (single key for all public/unlisted links):", settingsTab));
 
 	g_apiKeyInput = new QLineEdit(settingsTab);
 	g_apiKeyInput->setEchoMode(QLineEdit::Password);
 	g_apiKeyInput->setPlaceholderText("Paste your AIza... API key here");
 	settingsLayout->addWidget(g_apiKeyInput);
 
-	settingsLayout->addWidget(new QLabel("Note: Your key is kept hidden on screen. Do not share or commit it to GitHub.", settingsTab));
+	settingsLayout->addWidget(
+		new QLabel("Note: Your key is kept hidden on screen. Do not share or commit it to GitHub.", settingsTab));
 	settingsLayout->addStretch();
 	tabs->addTab(settingsTab, "Settings");
 
@@ -514,9 +711,28 @@ void obs_module_unload(void)
 		g_pollTimer->stop();
 		g_pollTimer = nullptr;
 	}
+	if (g_statsTimer) {
+		g_statsTimer->stop();
+		g_statsTimer = nullptr;
+	}
+	if (g_cpuUsageInfo) {
+		os_cpu_usage_info_destroy(g_cpuUsageInfo);
+		g_cpuUsageInfo = nullptr;
+	}
 	g_obsStatusLabel = nullptr;
 	g_platformStatusLabel = nullptr;
 	g_lastUpdatedLabel = nullptr;
+	g_cpuLabel = nullptr;
+	g_memLabel = nullptr;
+	g_diskFreeLabel = nullptr;
+	g_diskFullInLabel = nullptr;
+	g_fpsLabel = nullptr;
+	g_renderTimeLabel = nullptr;
+	g_renderLagLabel = nullptr;
+	g_encodeLagLabel = nullptr;
+	g_droppedFramesLabel = nullptr;
+	g_totalDataLabel = nullptr;
+	g_bitrateLabel = nullptr;
 	g_destinationsTable = nullptr;
 	g_linksInput = nullptr;
 	g_apiKeyInput = nullptr;
