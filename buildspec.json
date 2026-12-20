@@ -37,7 +37,7 @@
         }
     },
     "name": "plugintemplate-for-obs",
-    "displayName": "Plugin Template for OBS",
+    "displayName": "OBS Live Control Monitor",
     "version": "1.0.0",
     "author": "Your Name Here",
     "website": "https://example.com",
