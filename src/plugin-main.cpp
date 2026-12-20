@@ -525,7 +525,7 @@ static QWidget *create_monitor_dock(QWidget *parent)
 	auto *rootLayout = new QVBoxLayout(root);
 	rootLayout->setContentsMargins(6, 6, 6, 6);
 
-	g_cpuUsageInfo = os_cpu_usage_info_create();
+	g_cpuUsageInfo = os_cpu_usage_info_start();
 
 	g_pollTimer = new QTimer(root);
 	g_pollTimer->setInterval(15000);
