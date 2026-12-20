@@ -33,7 +33,7 @@
     },
     "platformConfig": {
         "macos": {
-            "bundleId": "com.example.plugintemplate-for-obs"
+            "bundleId": "com.arshadpt7.obs-live-control-monitor"
         }
     },
     "name": "obs-live-control-monitor",
